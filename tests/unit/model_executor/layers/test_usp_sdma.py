@@ -87,7 +87,6 @@ def _plain_call(**overrides):
         backend=AttentionBackendType.SDPA,
         ring_world_size=1,
         joint_strategy=None,
-        fp8_comms=None,
         extra_inputs=[],
         has_kv_cache=False,
         head_balanced=False,
@@ -128,7 +127,6 @@ def test_ulysses_calls_the_sdma_path_covers(rocm, overrides):
     "overrides",
     [
         {"ring_world_size": 2},
-        {"fp8_comms": object()},
         {"has_kv_cache": True},
         {"head_balanced": True},
         {"value": torch.zeros(1, 8, 4, 32)},
@@ -142,6 +140,29 @@ def test_ulysses_calls_the_sdma_path_covers(rocm, overrides):
 )
 def test_calls_the_sdma_path_does_not_cover_stay_on_rccl(rocm, overrides):
     assert _reason(**overrides) is not None
+
+
+@pytest.mark.parametrize(("extra_inputs", "taken"), [([], True), ([("gate", torch.zeros(1, 8, 4, 16))], False)])
+def test_fp8_calls_take_the_sdma_path_without_extra_inputs(rocm, monkeypatch, extra_inputs, taken):
+    scales = object()
+    handed = []
+    monkeypatch.setattr(usp_sdma.dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(usp_sdma, "attention", lambda *tensors, **call: handed.append(call["fp8_comms"]) or "out")
+    call = _plain_call(extra_inputs=extra_inputs)
+    out = usp_sdma.run(
+        call.pop("query"),
+        call.pop("key"),
+        call.pop("value"),
+        group=None,
+        dropout_p=0.0,
+        is_causal=False,
+        joint_key=None,
+        joint_value=None,
+        kv_head_repeat=1,
+        fp8_comms=scales,
+        **call,
+    )
+    assert (out, handed) == (("out", [scales]) if taken else (None, []))
 
 
 def test_cuda_builds_stay_on_rccl(monkeypatch):

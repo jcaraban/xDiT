@@ -470,7 +470,7 @@ def _rotate_for_backend(query, key, backend):
     return spec.prequant_rotate(query, key)
 
 
-# ---- quantized all-to-all helpers (called from USP, thin) ------------------
+# ---- the codec: what an FP8 call puts on the wire, whichever all-to-all carries it ----
 
 
 def _per_tensor_quant(x: torch.Tensor, scale_t: torch.Tensor):
@@ -482,6 +482,28 @@ def _per_tensor_quant(x: torch.Tensor, scale_t: torch.Tensor):
     # Clamp before the cast: fp8 has no saturation, so overflow would cast to NaN.
     x_fp8 = (x.float() / scale_t).clamp(-dtype_max, dtype_max).to(fp8_dtype)
     return x_fp8, scale_t
+
+
+def quantize_inputs(query, key, value, call: Fp8CommsCall, backend):
+    """Q and K rotated as `backend`'s FP8 path expects, and Q/K/V quantized with the layer's scales."""
+    query, key = _rotate_for_backend(query, key, backend)
+    return tuple(_per_tensor_quant(x, s)[0] for x, s in zip((query, key, value), call[:3]))
+
+
+def prequantized_kwargs(q_descale, k_descale, v_descale) -> dict:
+    """The attention kwargs for a backend that is handed `quantize_inputs`' tensors."""
+    return {"pre_quantized": True, "q_descale": q_descale, "k_descale": k_descale, "v_descale": v_descale}
+
+
+def quantize_output(out: torch.Tensor, o_scale: torch.Tensor) -> torch.Tensor:
+    return _per_tensor_quant(out, o_scale)[0]
+
+
+def dequantize_output(out_fp8: torch.Tensor, o_scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    return (out_fp8.float() * o_scale).to(dtype)
+
+
+# ---- quantized all-to-all helpers (called from USP, thin) ------------------
 
 
 def fp8_comms_input_all_to_all(query, key, value, q_scale, k_scale, v_scale, backend):
@@ -498,13 +520,7 @@ def fp8_comms_input_all_to_all(query, key, value, q_scale, k_scale, v_scale, bac
     value = _ft_c_input_all_to_all(v_fp8)
 
     qkv_amaxes = (q_descale.item(), k_descale.item(), v_descale.item()) if _FP8_LOG_SCALES else None
-    attn_kwargs_update = {
-        "pre_quantized": True,
-        "q_descale": q_descale,
-        "k_descale": k_descale,
-        "v_descale": v_descale,
-    }
-    return query, key, value, attn_kwargs_update, qkv_amaxes
+    return query, key, value, prequantized_kwargs(q_descale, k_descale, v_descale), qkv_amaxes
 
 
 def fp8_comms_output_all_to_all(out: torch.Tensor, o_scale: torch.Tensor, qkv_amaxes=None):
@@ -520,8 +536,8 @@ def fp8_comms_output_all_to_all(out: torch.Tensor, o_scale: torch.Tensor, qkv_am
             f"v_amax={v_amax:.4f} out_amax={out_amax:.4f}"
         )
     restore_dtype = out.dtype
-    out_fp8, out_descale = _per_tensor_quant(out, o_scale)
-    return (_ft_c_output_all_to_all(out_fp8).float() * out_descale).to(restore_dtype)
+    out_fp8 = quantize_output(out, o_scale)
+    return dequantize_output(_ft_c_output_all_to_all(out_fp8), o_scale, restore_dtype)
 
 
 # ---- config validation (module-level, mirrors validate_vae_config) ---------

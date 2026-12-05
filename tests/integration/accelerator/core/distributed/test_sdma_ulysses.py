@@ -686,6 +686,81 @@ def test_usp_on_sdma_matches_rccl(accelerator_ranks, kernel_issue):
     accelerator_ranks(_usp_worker, world_size=4, timeout=600, args=(kernel_issue,))
 
 
+def _fp8_comms_worker(rank, world_size, init_method, kernel_issue):
+    import torch
+    import torch.distributed as dist
+
+    from xfuser.core.attention.spec import AttentionBackendType
+    from xfuser.core.distributed import fp8_comms, get_runtime_state, get_ulysses_parallel_group
+    from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+    from xfuser.model_executor.layers import usp, usp_sdma
+
+    try:
+        device = _setup(rank, world_size, init_method, world_size)
+        _OPTIONS["kernel_issue"] = kernel_issue
+        backend = AttentionBackendType.AITER_FP8
+        # As the runtime's backend it prepares the rotation its FP8 path applies to Q and K.
+        get_runtime_state().set_attention_backend(backend.name)
+        generator = torch.Generator(device=device).manual_seed(rank)
+        # The same scales on every rank, as a layer's calibration gives them; each tensor its own.
+        call = fp8_comms.Fp8CommsCall(*(torch.full((1,), s, device=device) for s in (0.02, 0.03, 0.025, 0.01)))
+        q, k, v = (
+            torch.randn(
+                1, 256, 6 * world_size, 128, generator=generator, device=device, dtype=torch.bfloat16
+            ).transpose(1, 2)
+            for _ in range(3)
+        )
+
+        def over_the_default_all_to_all():
+            fq, fk, fv, kwargs, _ = fp8_comms.fp8_comms_input_all_to_all(q, k, v, *call[:3], backend)
+            out, _ = usp._get_attention_function(backend=backend)(
+                fq, fk, fv, dropout_p=0.0, is_causal=False, joint_attn_kwargs=None, attention_kwargs=kwargs
+            )
+            return fp8_comms.fp8_comms_output_all_to_all(out, call.o_scale)
+
+        def on_the_path(mode, **overrides):
+            settings = dict(
+                group=get_ulysses_parallel_group(),
+                backend=backend,
+                dropout_p=0.0,
+                is_causal=False,
+                attention_kwargs=None,
+                extra_inputs=[],
+                joint_key=None,
+                joint_value=None,
+                joint_strategy=None,
+                kv_head_repeat=1,
+                fp8_comms=call,
+                ring_world_size=1,
+                has_kv_cache=False,
+                head_balanced=False,
+            )
+            previous = _configure(mode, 2)
+            try:
+                return usp_sdma.run(q, k, v, **{**settings, **overrides})
+            finally:
+                _set_config(previous)
+
+        expected = over_the_default_all_to_all()
+        packed = on_the_path("packed")
+        actual = on_the_path("sdma")
+        assert actual.dtype == packed.dtype == expected.dtype == q.dtype
+        # The same FP8 bytes in the same layout, so SDMA must match it exactly.
+        torch.testing.assert_close(actual, packed, rtol=0, atol=0)
+        # Both sides dequantize the same FP8 grid; the backend may round differently for the layouts.
+        torch.testing.assert_close(actual, expected, atol=2 * float(call.o_scale), rtol=0)
+        # FP8 calls with extra inputs stay on the default all-to-all, which rejects them.
+        assert on_the_path("sdma", extra_inputs=[("gate", q)]) is None
+        dist.barrier()
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+def test_fp8_comms_on_sdma_match_rccl(accelerator_ranks, kernel_issue):
+    accelerator_ranks(_fp8_comms_worker, world_size=4, timeout=600, args=(kernel_issue,))
+
+
 def _flydsl_installed():
     import importlib.util
 

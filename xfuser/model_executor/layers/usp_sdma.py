@@ -33,10 +33,12 @@ so the transformer keeps its graphs, and the call goes through a second registra
 ops without the tag.
 
 The path covers Ulysses with joint tensors (front or rear), extra per-head inputs and
-grouped-query K/V, with a dense backend. Ring attention, FP8 communication, the PipeFusion
-KV cache, head balancing, sparse backends, a trailing SP pad behind rear joint tensors and
-attention_kwargs it does not forward stay on the default all-to-all. A call made while a
-CUDA graph is being captured anyway (by torch.cuda.graph, or a torch without graph
+grouped-query K/V, with a dense backend, and FP8 communication: the call's tensors are then
+quantized before they are packed and its output before it is sent back
+(xfuser/core/distributed/fp8_comms.py), so the exchange itself is the same. Ring attention, the
+PipeFusion KV cache, head balancing, sparse backends, a trailing SP pad behind rear joint
+tensors and attention_kwargs it does not forward stay on the default all-to-all. A call made
+while a CUDA graph is being captured anyway (by torch.cuda.graph, or a torch without graph
 partitioning) exchanges the packed tensors over the default all-to-all.
 """
 
@@ -54,6 +56,7 @@ from xfuser.core.distributed import (
     get_ulysses_parallel_world_size,
     runtime_state_is_initialized,
 )
+import xfuser.core.distributed.fp8_comms as fp8
 from xfuser.core.distributed.sdma import ulysses
 from xfuser.core.utils.runner_utils import log
 from xfuser.model_executor.layers.plain_linear import plain_linear
@@ -142,7 +145,6 @@ def call_reason(
     backend,
     ring_world_size: int,
     joint_strategy,
-    fp8_comms,
     has_kv_cache: bool,
     head_balanced: bool,
     attention_kwargs,
@@ -155,8 +157,6 @@ def call_reason(
         return "ring attention"
     if joint_strategy not in (None, "front", "rear"):
         return f"joint strategy {joint_strategy!r}"
-    if fp8_comms is not None:
-        return "FP8 communication"
     if has_kv_cache:
         return "PipeFusion KV cache"
     if head_balanced:
@@ -204,12 +204,14 @@ def run(
     joint_value,
     joint_strategy,
     kv_head_repeat: int,
+    fp8_comms: Optional[fp8.Fp8CommsCall] = None,
     **settings,
 ):
     """USP's Ulysses attention on this path; returns its output, or None when the call stays on
     the default all-to-all (warning once per reason). Inputs are USP's [b, H, s, d] after its
     joint handling: Q carries the joint rows, and `joint_key` / `joint_value` are this rank's
-    head slice. `settings` are `call_reason`'s other arguments."""
+    head slice. `fp8_comms`: the call's scales if it exchanges FP8. `settings` are
+    `call_reason`'s other arguments."""
     if dist.get_world_size(group) <= 1:
         return None
     reason = unsupported_reason(
@@ -223,6 +225,8 @@ def run(
         is_causal=is_causal,
         **settings,
     )
+    if reason is None and fp8_comms is not None and extra_inputs:
+        reason = "FP8 communication with extra inputs"
     if reason is not None:
         warn_fallback(reason)
         return None
@@ -240,6 +244,7 @@ def run(
         joint_value=joint_value if joint_strategy else None,
         joint_strategy=joint_strategy,
         kv_head_repeat=kv_head_repeat,
+        fp8_comms=fp8_comms,
     )
 
 
@@ -289,8 +294,11 @@ def finish(
     attention_kwargs,
     kv_head_repeat,
     group: dist.ProcessGroup,
+    wire_scales: Sequence[torch.Tensor] = (),
 ):
-    """Attend and exchange back; returns USP's [b, H, s, d] (a transposed view of [b, s, H, d])."""
+    """Attend and exchange back; returns USP's [b, H, s, d] (a transposed view of [b, s, H, d]).
+    `wire_scales`: an FP8 call's Q, K, V and output scales (`packed` is then FP8, and so is the
+    output returned, for the caller to dequantize)."""
     kwargs = attention_kwargs or {}
     out = _call_ops()[2](
         token,
@@ -309,6 +317,7 @@ def finish(
         int(kv_head_repeat),
         _config().group_streams,
         group.group_name,
+        list(wire_scales),
     )
     return out.transpose(1, 2)
 
@@ -328,10 +337,15 @@ def attention(
     joint_value=None,
     joint_strategy=None,
     kv_head_repeat: int = 1,
+    fp8_comms: Optional[fp8.Fp8CommsCall] = None,
 ):
     """USP's Ulysses attention through the SDMA ops. Inputs are USP's [b, H, s, d] after its joint
-    handling (Q carries the joint rows; `joint_key` / `joint_value` are this rank's head slice)."""
+    handling (Q carries the joint rows; `joint_key` / `joint_value` are this rank's head slice).
+    With `fp8_comms` the call exchanges Q/K/V and its output in FP8, with the layer's scales."""
     world = dist.get_world_size(group)
+    dtype = query.dtype
+    if fp8_comms is not None:
+        query, key, value = fp8.quantize_inputs(query, key, value, fp8_comms, backend)
     tensors = [query, key, value, *(x for _, x in extra_inputs)]
     joint_rows = joint_key.shape[2] if joint_key is not None else 0
     reserved = _reserved(joint_rows, joint_strategy, len(tensors))
@@ -346,7 +360,7 @@ def attention(
         offsets = [o + h for o, h in zip(offsets, group_sizes)]
         packed.append(ulysses.pack_group(pieces))
         token = send(token, packed[-1], g, [], group.group_name)
-    return finish(
+    out = finish(
         token,
         packed,
         spec,
@@ -359,15 +373,22 @@ def attention(
         attention_kwargs=attention_kwargs,
         kv_head_repeat=kv_head_repeat,
         group=group,
+        wire_scales=fp8_comms or (),
     )
+    return out if fp8_comms is None else fp8.dequantize_output(out, fp8_comms.o_scale, dtype)
 
 
-def _attend_fn(backend, dropout_p, is_causal, attention_kwargs, extra_names, joint_front, joint, kv_head_repeat):
-    """Run the backend on one head group as USP would after its input all-to-all."""
+def _attend_fn(
+    backend, dropout_p, is_causal, attention_kwargs, extra_names, joint_front, joint, kv_head_repeat, wire_scales=()
+):
+    """Run the backend on one head group as USP would after its input all-to-all. With
+    `wire_scales` (`finish`) the group is FP8 and its output is quantized for the way back."""
     from xfuser.model_executor.layers import usp
 
     attention_function = usp._get_attention_function(backend=backend)
     valid = attention_kwargs["valid_kv_len"]
+    if wire_scales:
+        attention_kwargs = {**attention_kwargs, **fp8.prequantized_kwargs(*wire_scales[:3])}
 
     def attend(q, k, v, *extras):
         kwargs = dict(attention_kwargs)
@@ -386,7 +407,7 @@ def _attend_fn(backend, dropout_p, is_causal, attention_kwargs, extra_names, joi
         out, _ = attention_function(
             q, k, v, dropout_p=dropout_p, is_causal=is_causal, joint_attn_kwargs=None, attention_kwargs=kwargs
         )
-        return out
+        return fp8.quantize_output(out, wire_scales[3]) if wire_scales else out
 
     return attend
 
@@ -486,6 +507,7 @@ def _finish_fake(
     kv_head_repeat,
     concurrent,
     group_name,
+    wire_scales,
 ):
     world, batch, head_dim = spec[0], spec[1], spec[2]
     rows, heads = spec[5], spec[6]
@@ -510,6 +532,7 @@ def _sdma_ulysses_finish(
     kv_head_repeat: int,
     concurrent: bool,
     group_name: str,
+    wire_scales: List[torch.Tensor],
 ) -> torch.Tensor:
     exchange = ulysses.Exchange.decode(spec, token.dtype)
     joint_front = exchange.reserved[1][0]
@@ -528,6 +551,7 @@ def _sdma_ulysses_finish(
         joint_front,
         joint_key is not None,
         kv_head_repeat,
+        wire_scales,
     )
     local: Sequence[Optional[torch.Tensor]] = [None, joint_key, joint_value] + [None] * (exchange.tensors - 3)
     return ulysses.finish(_group(group_name), attend, local, concurrent)
@@ -544,6 +568,29 @@ def _sdma_ulysses_finish(
 #   in one head group (`qk_first_attention`), for models whose QK norm spans every head.
 
 _PROCESSORS: Dict[type, type] = {}
+
+
+def _overlap_backend(backend, attention_kwargs):
+    """The backend (`backend`, or the runtime's) of a call that overlaps its projection with the
+    exchange, or None when it cannot: for a reason `call_reason` gives (warned), or under FP8
+    communication, since these calls pack BF16 and USP's path quantizes what it packs."""
+    runtime = get_runtime_state()
+    if runtime.fp8_comms is not None:
+        return None
+    if backend is None:
+        backend = runtime.attention_backend
+    reason = call_reason(
+        backend=backend,
+        ring_world_size=get_ring_parallel_world_size(),
+        joint_strategy=None,
+        has_kv_cache=False,
+        head_balanced=runtime.runtime_config.use_sparseattn_head_balance,
+        attention_kwargs=attention_kwargs,
+    )
+    if reason is not None:
+        warn_fallback(reason)
+        return None
+    return backend
 
 
 def sdma_processor(base: type):
@@ -666,20 +713,8 @@ def qk_first_attention(
     world = dist.get_world_size(group)
     if world <= 1 or heads % world:
         return None
-    runtime = get_runtime_state()
+    backend = _overlap_backend(backend, attention_kwargs)
     if backend is None:
-        backend = runtime.attention_backend
-    reason = call_reason(
-        backend=backend,
-        ring_world_size=get_ring_parallel_world_size(),
-        joint_strategy=None,
-        fp8_comms=runtime.fp8_comms,
-        has_kv_cache=False,
-        head_balanced=runtime.runtime_config.use_sparseattn_head_balance,
-        attention_kwargs=attention_kwargs,
-    )
-    if reason is not None:
-        warn_fallback(reason)
         return None
     per_rank = heads // world
     spec = ulysses.encode(world, ref.shape[0], head_dim, [ref.shape[1]] * 3, [per_rank] * 3, [(0, 0)] * 3, 1)
@@ -760,20 +795,8 @@ def grouped_qkv_attention(
     world = dist.get_world_size(group)
     if layout is None or layout[0] != world:
         return None
-    runtime = get_runtime_state()
+    backend = _overlap_backend(backend, attention_kwargs)
     if backend is None:
-        backend = runtime.attention_backend
-    reason = call_reason(
-        backend=backend,
-        ring_world_size=get_ring_parallel_world_size(),
-        joint_strategy=None,
-        fp8_comms=runtime.fp8_comms,
-        has_kv_cache=False,
-        head_balanced=runtime.runtime_config.use_sparseattn_head_balance,
-        attention_kwargs=attention_kwargs,
-    )
-    if reason is not None:
-        warn_fallback(reason)
         return None
     _, sizes, head_dim = layout
     if sizes != ulysses.head_split((sum(h for (h,) in sizes),), _config().head_groups):

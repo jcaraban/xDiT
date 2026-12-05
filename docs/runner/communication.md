@@ -75,8 +75,10 @@ use, or loads a prebuilt library from `XDIT_SDMA_LIB`. See the
 | `--ulysses_sdma_kernel_issue` | Issues the copies from a GPU kernel on the compute stream instead of from the host: CUDA graphs replay the exchange, and a send costs no host work. Validated on `gfx942` and `gfx950`. Needs a ROCm installation that ships the KFD thunk as a static library (`libhsakmt.a` with its headers), which the transport links to open copy-engine queues of its own. |
 
 These options require `--ulysses_a2a sdma`. Unsupported calls fall back to regular
-collectives with a warning: Ring, FP8 communication, PipeFusion KV caching, head
-balancing, sparse kernels, attention masks, and certain padded joint-text layouts.
+collectives with a warning: Ring, PipeFusion KV caching, head balancing, sparse
+kernels, attention masks, and certain padded joint-text layouts.
+With `--use_fp8_comms` the SDMA copies carry the FP8 tensors; such calls do not take
+the `--ulysses_sdma_overlap_qkv` path.
 While SDMA is selected without `--ulysses_sdma_kernel_issue`, the runner disables
 transformer CUDA graphs because host-issued copies cannot replay; other components
 can retain their graphs.
