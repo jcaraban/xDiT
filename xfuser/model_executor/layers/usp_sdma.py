@@ -783,7 +783,7 @@ def _prepare_grouped_qkv(attn: torch.nn.Module, world: int) -> bool:
 
 
 def grouped_qkv_attention(
-    attn, hidden_states, norm_rope, *, backend, attention_kwargs, group: dist.ProcessGroup, pack=None
+    attn, hidden_states, norm_rope, *, backend, attention_kwargs, group: dist.ProcessGroup, pack=None, quant_pack=None
 ):
     """Ulysses attention with Q/K/V projected one head group at a time; returns USP's [b, H, s, d],
     or None when the call cannot take this path (the processor then runs its usual one).
@@ -793,7 +793,9 @@ def grouped_qkv_attention(
     `pack(qkv, world, head_dim)`, if given, replaces both `norm_rope` and `ulysses.pack_group` for
     a group: from the group's [b, s, 3 * h * d] projection it returns what they would give, up to
     rounding, or None to leave the group to them. Under FP8 communication each group is quantized
-    after `norm_rope`, with the scales of `attn` (`pack` does not apply).
+    after `norm_rope`, with the scales of `attn`; `quant_pack(qkv, world, head_dim, scales, dtype)`,
+    if given, then stands for `norm_rope`, that quantization and the packing, for a backend whose
+    Q/K rotation is hadamard.rotate_qk (`scales`: Q's, K's and V's; `dtype`: the FP8 one).
     """
     if not overlap_qkv():
         return None
@@ -820,6 +822,7 @@ def grouped_qkv_attention(
         group,
     )
     send = _call_ops()[1]
+    wire_dtype = None if scales is None or quant_pack is None else fp8.hadamard_wire_dtype(backend)
     packed = []
     for g in range(len(sizes)):
         weight, bias = getattr(attn, f"{_GROUPED}_w{g}"), getattr(attn, f"{_GROUPED}_b{g}")
@@ -829,7 +832,10 @@ def grouped_qkv_attention(
             qkv = torch.nn.functional.linear(hidden_states, weight, bias)
         else:
             qkv = torch.ops.xfuser.sdma_ulysses_linear(token, hidden_states, weight, bias)
-        group_packed = None if pack is None or scales is not None else pack(qkv, world, head_dim)
+        if scales is None:
+            group_packed = None if pack is None else pack(qkv, world, head_dim)
+        else:
+            group_packed = None if wire_dtype is None else quant_pack(qkv, world, head_dim, scales[:3], wire_dtype)
         if group_packed is None:
             q, k, v = (x.unflatten(-1, (-1, head_dim)) for x in qkv.chunk(3, dim=-1))
             q, k, v = norm_rope(q, k, v)

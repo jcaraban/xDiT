@@ -499,6 +499,19 @@ def quantize_inputs(query, key, value, call: Fp8CommsCall, backend):
     return tuple(_per_tensor_quant(x, s)[0] for x, s in zip((query, key, value), call[:3]))
 
 
+def hadamard_wire_dtype(backend) -> Optional[torch.dtype]:
+    """The FP8 dtype `quantize_inputs` writes when it rotates Q/K for `backend` with
+    hadamard.rotate_qk, else None: what a kernel that fuses this codec has to reproduce."""
+    import aiter
+
+    from xfuser.core.attention.numerics import hadamard
+
+    spec = _spec(backend)
+    if spec is None or spec.prequant_rotate is not hadamard.rotate_qk:
+        return None
+    return aiter.dtypes.fp8
+
+
 def prequantized_kwargs(q_descale, k_descale, v_descale) -> dict:
     """The attention kwargs for a backend that is handed `quantize_inputs`' tensors."""
     return {"pre_quantized": True, "q_descale": q_descale, "k_descale": k_descale, "v_descale": v_descale}
