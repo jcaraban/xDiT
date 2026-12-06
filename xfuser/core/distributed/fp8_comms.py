@@ -508,6 +508,14 @@ def quantize_output(out: torch.Tensor, o_scale: torch.Tensor) -> torch.Tensor:
     return _per_tensor_quant(out, o_scale)[0]
 
 
+def quantize_output_eager(out: torch.Tensor, o_scale: torch.Tensor) -> torch.Tensor:
+    """`quantize_output` for code that runs eagerly (inside an op): AITER's kernel writes the same
+    bytes in one pass (it saturates), where the torch ops above, fused only when traced, take four."""
+    import aiter
+
+    return aiter.per_tensor_quant(out, scale=o_scale, quant_dtype=aiter.dtypes.fp8)[0]
+
+
 def dequantize_output(out_fp8: torch.Tensor, o_scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return (out_fp8.float() * o_scale).to(dtype)
 

@@ -407,7 +407,7 @@ def _attend_fn(
         out, _ = attention_function(
             q, k, v, dropout_p=dropout_p, is_causal=is_causal, joint_attn_kwargs=None, attention_kwargs=kwargs
         )
-        return fp8.quantize_output(out, wire_scales[3]) if wire_scales else out
+        return fp8.quantize_output_eager(out, wire_scales[3]) if wire_scales else out
 
     return attend
 
