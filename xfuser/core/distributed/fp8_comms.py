@@ -425,14 +425,23 @@ def fp8_attention_kwargs(fp8_comms, attn, query, key, value, is_cross_attention,
     synced = fp8_comms.observe_qkv(attn, query, key, value, backend)
     if not synced:
         return {}
-    return {
-        "fp8_comms": Fp8CommsCall(
-            attn.fp8_q_scale,
-            attn.fp8_k_scale,
-            attn.fp8_v_scale,
-            attn.fp8_o_scale,
-        )
-    }
+    return {"fp8_comms": _call_scales(attn)}
+
+
+def _call_scales(attn) -> Fp8CommsCall:
+    return Fp8CommsCall(attn.fp8_q_scale, attn.fp8_k_scale, attn.fp8_v_scale, attn.fp8_o_scale)
+
+
+def synced_call(fp8_comms, attn, backend) -> Optional[Fp8CommsCall]:
+    """The scales of a self-attention call once calibration has synced them, else None: for a
+    caller that has no whole Q/K/V to observe, and leaves the call to one that does until then."""
+    if fp8_comms is None or not _accepts_prequantized(backend):
+        return None
+    owner = getattr(attn, "fp8_comms_owner", None)
+    state = None if owner is None else fp8_comms.get_model_state(owner)
+    if state is None or not state.synced or not hasattr(attn, "fp8_comms_layer_idx"):
+        return None
+    return _call_scales(attn)
 
 
 def fp8_observe_output(fp8_comms, attn, out, is_cross_attention) -> None:

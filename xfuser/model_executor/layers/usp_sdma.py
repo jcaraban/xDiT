@@ -570,15 +570,19 @@ def _sdma_ulysses_finish(
 _PROCESSORS: Dict[type, type] = {}
 
 
-def _overlap_backend(backend, attention_kwargs):
-    """The backend (`backend`, or the runtime's) of a call that overlaps its projection with the
-    exchange, or None when it cannot: for a reason `call_reason` gives (warned), or under FP8
-    communication, since these calls pack BF16 and USP's path quantizes what it packs."""
+def _overlap_backend(backend, attention_kwargs, attn=None):
+    """(The backend (`backend`, or the runtime's), the call's FP8 scales or None) of a call that
+    overlaps its projection with the exchange, or None when it cannot: for a reason `call_reason`
+    gives (warned), or under FP8 communication without the scales of `attn` (a path that does not
+    quantize, or a calibration step, which USP's path observes)."""
     runtime = get_runtime_state()
-    if runtime.fp8_comms is not None:
-        return None
     if backend is None:
         backend = runtime.attention_backend
+    scales = None
+    if runtime.fp8_comms is not None:
+        scales = None if attn is None else fp8.synced_call(runtime.fp8_comms, attn, backend)
+        if scales is None:
+            return None
     reason = call_reason(
         backend=backend,
         ring_world_size=get_ring_parallel_world_size(),
@@ -590,7 +594,7 @@ def _overlap_backend(backend, attention_kwargs):
     if reason is not None:
         warn_fallback(reason)
         return None
-    return backend
+    return backend, scales
 
 
 def sdma_processor(base: type):
@@ -713,9 +717,10 @@ def qk_first_attention(
     world = dist.get_world_size(group)
     if world <= 1 or heads % world:
         return None
-    backend = _overlap_backend(backend, attention_kwargs)
-    if backend is None:
+    found = _overlap_backend(backend, attention_kwargs)
+    if found is None:
         return None
+    backend, _ = found
     per_rank = heads // world
     spec = ulysses.encode(world, ref.shape[0], head_dim, [ref.shape[1]] * 3, [per_rank] * 3, [(0, 0)] * 3, 1)
     begin_op, send, _ = _call_ops()
@@ -787,7 +792,8 @@ def grouped_qkv_attention(
     the group, and returns them normed and rotated, as the model does for all heads.
     `pack(qkv, world, head_dim)`, if given, replaces both `norm_rope` and `ulysses.pack_group` for
     a group: from the group's [b, s, 3 * h * d] projection it returns what they would give, up to
-    rounding, or None to leave the group to them.
+    rounding, or None to leave the group to them. Under FP8 communication each group is quantized
+    after `norm_rope`, with the scales of `attn` (`pack` does not apply).
     """
     if not overlap_qkv():
         return None
@@ -795,17 +801,19 @@ def grouped_qkv_attention(
     world = dist.get_world_size(group)
     if layout is None or layout[0] != world:
         return None
-    backend = _overlap_backend(backend, attention_kwargs)
-    if backend is None:
+    found = _overlap_backend(backend, attention_kwargs, attn)
+    if found is None:
         return None
+    backend, scales = found
     _, sizes, head_dim = layout
     if sizes != ulysses.head_split((sum(h for (h,) in sizes),), _config().head_groups):
         return None
     per_rank = sum(h for (h,) in sizes)
     # A view of hidden_states, not a new tensor: only that orders the call after the previous
     # block's, which Inductor could otherwise open while that one is still open.
+    ref = hidden_states[:, :1, None, :1].expand(-1, -1, -1, head_dim)
     token, spec, _ = begin(
-        hidden_states[:, :1, None, :1].expand(-1, -1, -1, head_dim),
+        ref if scales is None else fp8.quantize_output(ref, scales.o_scale),
         [hidden_states.shape[1]] * 3,
         [per_rank] * 3,
         [(0, 0)] * 3,
@@ -821,14 +829,16 @@ def grouped_qkv_attention(
             qkv = torch.nn.functional.linear(hidden_states, weight, bias)
         else:
             qkv = torch.ops.xfuser.sdma_ulysses_linear(token, hidden_states, weight, bias)
-        group_packed = None if pack is None else pack(qkv, world, head_dim)
+        group_packed = None if pack is None or scales is not None else pack(qkv, world, head_dim)
         if group_packed is None:
             q, k, v = (x.unflatten(-1, (-1, head_dim)) for x in qkv.chunk(3, dim=-1))
             q, k, v = norm_rope(q, k, v)
+            if scales is not None:
+                q, k, v = fp8.quantize_inputs(q, k, v, scales, backend)
             group_packed = ulysses.pack_group([ulysses.pieces_from_grouped(x, world) for x in (q, k, v)])
         packed.append(group_packed)
         token = send(token, packed[-1], g, [], group.group_name)
-    return finish(
+    out = finish(
         token,
         packed,
         spec,
@@ -841,4 +851,6 @@ def grouped_qkv_attention(
         attention_kwargs=attention_kwargs,
         kv_head_repeat=1,
         group=group,
+        wire_scales=scales or (),
     )
+    return out if scales is None else fp8.dequantize_output(out, scales.o_scale, hidden_states.dtype)
