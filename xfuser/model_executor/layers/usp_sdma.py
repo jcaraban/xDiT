@@ -39,9 +39,10 @@ attention_kwargs it does not forward stay on the default all-to-all. A call made
 CUDA graph is being captured anyway (by torch.cuda.graph, or a torch without graph
 partitioning) exchanges the packed tensors over the default all-to-all.
 
-FP8 communication travels only where Q/K/V are projected one head group at a time
-(`grouped_qkv_attention`): each group is quantized before it is packed and the output before
-it is sent back (xfuser/core/distributed/fp8_comms.py), so the exchange itself is the same.
+FP8 communication travels only where Q/K/V are projected one head group at a time and the model
+has a kernel that quantizes a group as it packs it (`grouped_qkv_attention`, `quant_pack`); the
+output is quantized before it is sent back (xfuser/core/distributed/fp8_comms.py), so the
+exchange itself is the same.
 """
 
 from typing import Dict, List, Optional, Sequence
@@ -786,10 +787,11 @@ def grouped_qkv_attention(
     the group, and returns them normed and rotated, as the model does for all heads.
     `pack(qkv, world, head_dim)`, if given, replaces both `norm_rope` and `ulysses.pack_group` for
     a group: from the group's [b, s, 3 * h * d] projection it returns what they would give, up to
-    rounding, or None to leave the group to them. Under FP8 communication each group is quantized
-    after `norm_rope`, with the scales of `attn`; `quant_pack(qkv, world, head_dim, scales, dtype)`,
-    if given, then stands for `norm_rope`, that quantization and the packing, for a backend whose
-    Q/K rotation is hadamard.rotate_qk (`scales`: Q's, K's and V's; `dtype`: the FP8 one).
+    rounding, or None to leave the group to them. Under FP8 communication the call takes this path
+    only with `quant_pack(qkv, world, head_dim, scales, dtype)`, which then stands for `norm_rope`,
+    the FP8 quantization and the packing of a group, for a backend whose Q/K rotation is
+    hadamard.rotate_qk (`scales`: Q's, K's and V's; `dtype`: the FP8 one); a group it returns None
+    for is quantized after `norm_rope`.
     """
     if not overlap_qkv():
         return None
@@ -801,6 +803,12 @@ def grouped_qkv_attention(
     if found is None:
         return None
     backend, scales = found
+    wire_dtype = None
+    if scales is not None:
+        # Quantized in torch the groups cost more than the default all-to-all saves at large sizes.
+        wire_dtype = None if quant_pack is None else fp8.hadamard_wire_dtype(backend)
+        if wire_dtype is None:
+            return None
     _, sizes, head_dim = layout
     if sizes != ulysses.head_split((sum(h for (h,) in sizes),), _config().head_groups):
         return None
@@ -816,7 +824,6 @@ def grouped_qkv_attention(
         group,
     )
     send = _call_ops()[1]
-    wire_dtype = None if scales is None or quant_pack is None else fp8.hadamard_wire_dtype(backend)
     packed = []
     for g in range(len(sizes)):
         weight, bias = getattr(attn, f"{_GROUPED}_w{g}"), getattr(attn, f"{_GROUPED}_b{g}")
@@ -829,7 +836,7 @@ def grouped_qkv_attention(
         if scales is None:
             group_packed = None if pack is None else pack(qkv, world, head_dim)
         else:
-            group_packed = None if wire_dtype is None else quant_pack(qkv, world, head_dim, scales[:3], wire_dtype)
+            group_packed = quant_pack(qkv, world, head_dim, scales[:3], wire_dtype)
         if group_packed is None:
             q, k, v = (x.unflatten(-1, (-1, head_dim)) for x in qkv.chunk(3, dim=-1))
             q, k, v = norm_rope(q, k, v)

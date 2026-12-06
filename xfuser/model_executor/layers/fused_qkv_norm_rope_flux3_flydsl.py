@@ -374,6 +374,11 @@ def _is_gfx950(t: torch.Tensor) -> bool:
     return (torch.cuda.get_device_properties(t.device).gcnArchName or "").split(":")[0] == "gfx950"
 
 
+def serves_fp8(t: torch.Tensor) -> bool:
+    """Whether `qkv_norm_rope_pack` can serve FP8 communication on the device of `t`."""
+    return t.is_cuda and has_flydsl() and _is_gfx950(t)
+
+
 def qkv_norm_rope_pack(
     qkv: torch.Tensor,
     norm_q: torch.nn.Module,

@@ -939,7 +939,7 @@ def _grouped_fp8_worker(rank, world_size, init_method, kernel_issue, fused):
                     qkv, world_size, head_dim, scales, fused_module.FP8_DTYPE
                 )
                 assert (packed is not None) == fused_module._is_gfx950(qkv), (
-                    "the quantizing pack: taken off gfx950 only"
+                    "the quantizing pack takes the call on gfx950 and nowhere else"
                 )
             for compiled in (False, True):
                 fn = torch.compile(grouped) if compiled else grouped
@@ -947,6 +947,10 @@ def _grouped_fp8_worker(rank, world_size, init_method, kernel_issue, fused):
                     x = torch.randn(1, rows, 256, generator=generator, device=device, dtype=torch.bfloat16)
                     rotary = _rotary(generator, device, rows, head_dim) if fused else None
                     actual = fn(attn, x, rotary)
+                    if not fused:
+                        # No quantizing pack: the call stays with USP's path and the default all-to-all.
+                        assert actual is None
+                        continue
                     assert actual is not None, "the grouped path declined the FP8 call"
                     assert actual.dtype == x.dtype
                     _configure("default", 1)
