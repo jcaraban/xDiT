@@ -99,7 +99,7 @@ not the entire model. Text FP8 is a separate opt-in for supported encoders.
 
 | Model | FP8 | FP4 | FP6 | A6W4 | INT8 | Text FP8 | Tiling | Slicing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| [CausalWan](#model-causalwan) | — | — | — | — | — | — | ✓ | ✓ |
+| [CausalWan](#model-causalwan) | ✓ | — | — | — | — | — | ✓ | ✓ |
 | [Chroma1-HD](#model-chroma1-hd) | — | — | — | — | — | — | — | — |
 | [Cosmos3-Nano](#model-cosmos3-nano) | ✓ | ✓ | — | — | — | — | ✓ | ✓ |
 | [Cosmos3-Super](#model-cosmos3-super) | ✓ | ✓ | — | — | — | — | ✓ | ✓ |

@@ -48,7 +48,7 @@ class xFuserCausalWanModel(xFuserModel):
         ulysses_degree=False,  # SP incompatible with KV cache initially
         ring_degree=False,
         fully_shard_degree=True,
-        use_fp8_gemms=False,
+        use_fp8_gemms=True,
         use_parallel_vae=True,
         use_parallel_vae_encoder=True,
         enable_tiling=True,
@@ -69,7 +69,7 @@ class xFuserCausalWanModel(xFuserModel):
         model_output_type="video",
         model_name="FastVideo/CausalWan2.2-I2V-A14B-Preview-Diffusers",
         output_name="causal_wan_i2v",
-        fp8_gemm_module_list=["transformer.blocks"],
+        fp8_gemm_module_list=["transformer.blocks", "transformer_2.blocks"],
         valid_tasks=["t2v", "i2v"],
         fsdp_strategy={
             "transformer": {

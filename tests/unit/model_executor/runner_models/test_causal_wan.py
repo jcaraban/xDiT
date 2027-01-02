@@ -10,6 +10,11 @@ def _single_process(monkeypatch):
     monkeypatch.setenv("WORLD_SIZE", "1")
 
 
+def test_fp8_gemms_are_accepted_and_cover_both_transformers():
+    model = xFuserCausalWanModel(xFuserArgs(model="CausalWan", task="t2v", gemm_quantization="fp8"))
+    assert model.settings.fp8_gemm_module_list == ["transformer.blocks", "transformer_2.blocks"]
+
+
 def _preprocess(num_frames):
     model = xFuserCausalWanModel(xFuserArgs(model="CausalWan", task="t2v"))
     args = {"prompt": "a fox", "dataset_path": None, "input_images": [], "seed": 0, "num_frames": num_frames}
